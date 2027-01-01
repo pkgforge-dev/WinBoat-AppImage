@@ -1,0 +1,18 @@
+diff --git a/src/libcrun/cgroup-resources.c b/src/libcrun/cgroup-resources.c
+index 3fe51ce..d4b36bb 100644
+--- a/src/libcrun/cgroup-resources.c
++++ b/src/libcrun/cgroup-resources.c
+@@ -1518,8 +1518,12 @@ update_cgroup_resources (const char *path,
+     {
+       size_t i;
+ 
++      /* A non-positive pids limit means unlimited.  Old podman stored -1 in
++         containers created with --pids-limit=-1, and crun used to ignore it
++         when no cgroup could be created.  Keep those containers working
++         without cgroups.  */
+       if (resources->block_io || resources->network || resources->hugepage_limits_len || resources->memory
+-          || resources->pids || resources->cpu)
++          || (resources->pids && resources->pids->limit > 0) || resources->cpu)
+         return crun_make_error (err, 0, "cannot set limits without cgroups");
+ 
+       for (i = 0; i < resources->devices_len; i++)

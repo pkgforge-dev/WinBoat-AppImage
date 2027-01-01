@@ -1,0 +1,84 @@
+#!/bin/sh
+
+# catatonit runs as pid 1 inside the container, which cannot read the appimage
+# mount point, so podman needs a real file outside it. The copy lives in a
+# stable directory because $APPDIR changes on every update
+WINBOAT_BIN_DIR="$DATADIR"/winboat-appimage
+mkdir -p "$WINBOAT_BIN_DIR"
+cp -f "$APPDIR"/shared/bin/catatonit "$WINBOAT_BIN_DIR"/catatonit.new.$$
+mv -f "$WINBOAT_BIN_DIR"/catatonit.new.$$ "$WINBOAT_BIN_DIR"/catatonit
+
+printf '[containers]\ninit_path = "%s"\n' "$WINBOAT_BIN_DIR/catatonit" > "$WINBOAT_BIN_DIR"/containers.conf
+export CONTAINERS_CONF_OVERRIDE="$WINBOAT_BIN_DIR"/containers.conf
+
+# rootless podman joins the user and mount namespace saved by an earlier run
+# (libpod/tmp/pause.pid or ns_handles) before any of its own code runs, so a
+# namespace saved before this launch's mount existed leaves podman without
+# conmon, crun or netavark. Drop the saved namespace files; if a pause process
+# still has containers in its namespace, stop before killing it
+drop_saved_ns() {
+	if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+		run_dir=$RUNTIMEDIR
+	else
+		uid=$APPIMAGE_UID
+		run_dir=/run/user/"$uid"
+		if [ ! -d "$run_dir" ]; then
+			run_dir=${TMPDIR:-/tmp}/storage-run-"$uid"
+		else
+			info=$(stat -c '%u %a' "$run_dir" 2>/dev/null) || info=
+			owner=${info%% *}
+			mode=${info#* }
+			if [ "$owner" != "$uid" ] || [ $(( 0$mode & 0722 )) -ne $(( 0700 )) ]; then
+				run_dir=${TMPDIR:-/tmp}/storage-run-"$uid"
+			fi
+		fi
+	fi
+	state_dir=$run_dir/libpod/tmp
+	pid_file="$state_dir"/pause.pid
+
+	# nothing has saved a namespace yet, which is the normal state until a
+	# rootless podman runs for the first time. Checking for the file keeps the
+	# shell from reporting the failed redirect on every launch
+	if [ ! -f "$pid_file" ]; then
+		rm -f "$state_dir"/ns_handles
+		return 0
+	fi
+
+	# podman writes the pid with no trailing newline, so read returns non-zero
+	# even when it read it: ignore the status and check the value instead
+	pid=
+	read -r pid < "$pid_file" || :
+	if [ -z "$pid" ]; then
+		rm -f "$pid_file" "$state_dir"/ns_handles
+		return 0
+	fi
+
+	# a recycled pid must never be killed: the pause process is the one with
+	# _PODMAN_PAUSE=1 in its environ
+	if [ ! -r /proc/"$pid"/environ ]; then
+		rm -f "$pid_file" "$state_dir"/ns_handles
+		return 0
+	fi
+	if ! tr '\0' '\n' < /proc/"$pid"/environ | grep -qx '_PODMAN_PAUSE=1'; then
+		rm -f "$pid_file" "$state_dir"/ns_handles
+		return 0
+	fi
+
+	# that namespace already has this launch's mount
+	[ ! -e /proc/"$pid"/root"$APPDIR"/AppRun ] || return 0
+
+	for p in /proc/[0-9]*; do
+		p=${p#/proc/}
+		if [ "$p" = "$pid" ] || [ ! /proc/"$p"/ns/mnt -ef /proc/"$pid"/ns/mnt ]; then
+			continue
+		fi
+		err_msg "podman is using a saved namespace without this AppImage mount, and pid $p still runs in it"
+		err_msg "Stop it with the podman that started it, then run this again"
+		exit 1
+	done
+
+	kill "$pid" 2>/dev/null || :
+	rm -f "$pid_file" "$state_dir"/ns_handles
+}
+
+drop_saved_ns
